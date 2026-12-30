@@ -198,13 +198,132 @@ function placeNavSlider(index,animate=true){if(!navSlider)return;navSlider.style
 function syncNavSlider(){const active=[...navBar.querySelectorAll('.nav')].findIndex(x=>x.classList.contains('active'));placeNavSlider(Math.max(0,active));}
 syncNavSlider();
 let navDrag=null,navDragSuppress=false;
-navBar.addEventListener('click',e=>{if(navDragSuppress&&e.isTrusted){e.preventDefault();e.stopImmediatePropagation();navDragSuppress=false;}},true);
-navBar.addEventListener('pointerdown',e=>{if(e.target.closest('.nav')){navDrag={startX:e.clientX,lastX:e.clientX};navBar.setPointerCapture?.(e.pointerId);navSlider.style.transition='none';}}, {passive:true});
-navBar.addEventListener('pointermove',e=>{if(!navDrag)return;navDrag.lastX=e.clientX;const width=navBar.clientWidth/3,dx=e.clientX-navDrag.startX;const active=[...navBar.querySelectorAll('.nav')].findIndex(x=>x.classList.contains('active'));const offset=Math.max(-.12,Math.min(2.12,active+dx/width));navSlider.style.transform=`translateX(${offset*100}%)`;}, {passive:true});
-function finishNavDrag(e){if(!navDrag)return;const dx=e.clientX-navDrag.startX;navDrag=null;const width=navBar.clientWidth/3;const active=[...navBar.querySelectorAll('.nav')].findIndex(x=>x.classList.contains('active'));const next=Math.max(0,Math.min(2,active+Math.round(dx/width)));if(next!==active){navDragSuppress=true;navBar.querySelectorAll('.nav')[next].click();setTimeout(()=>{navDragSuppress=false;},500);}else syncNavSlider();}
-navBar.addEventListener('pointerup',finishNavDrag);navBar.addEventListener('pointercancel',()=>{navDrag=null;syncNavSlider()});
+let navSuppressTimer=null;
+// Only capture the pointer after a real horizontal drag. A tap remains a
+// native button click (including touch and keyboard accessibility).
+navBar.addEventListener('click',e=>{if(navDragSuppress&&e.isTrusted&&e.detail!==0){e.preventDefault();e.stopImmediatePropagation();navDragSuppress=false;clearTimeout(navSuppressTimer)}},true);
+navBar.addEventListener('pointerdown',e=>{
+  if(e.isPrimary===false||e.button!==0||!e.target.closest('.nav')||navDrag)return;
+  navDragSuppress=false;clearTimeout(navSuppressTimer);
+  navDrag={id:e.pointerId,startX:e.clientX,startY:e.clientY,lastX:e.clientX,dragged:false};
+},{passive:true});
+document.addEventListener('pointermove',e=>{
+  if(!navDrag||navDrag.id!==e.pointerId)return;
+  const dx=e.clientX-navDrag.startX,dy=e.clientY-navDrag.startY;
+  if(!navDrag.dragged){
+    if(Math.abs(dx)<8||Math.abs(dx)<Math.abs(dy)*1.25)return;
+    navDrag.dragged=true;
+    try{navBar.setPointerCapture?.(e.pointerId)}catch(err){}
+    navSlider.style.transition='none';
+  }
+  navDrag.lastX=e.clientX;
+  const width=navBar.clientWidth/3,active=[...navBar.querySelectorAll('.nav')].findIndex(x=>x.classList.contains('active'));
+  if(!width)return;
+  const offset=Math.max(-.12,Math.min(2.12,active+dx/width));
+  navSlider.style.transform=`translateX(${offset*100}%)`;
+},{passive:true});
+function finishNavDrag(e){
+  if(!navDrag||navDrag.id!==e.pointerId)return;
+  const gesture=navDrag;navDrag=null;
+  if(!gesture.dragged)return;
+  const dx=e.clientX-gesture.startX,width=navBar.clientWidth/3;
+  const active=[...navBar.querySelectorAll('.nav')].findIndex(x=>x.classList.contains('active'));
+  const next=width?Math.max(0,Math.min(2,active+Math.round(dx/width))):active;
+  navDragSuppress=true;
+  clearTimeout(navSuppressTimer);
+  navSuppressTimer=setTimeout(()=>{navDragSuppress=false},500);
+  if(next!==active)navBar.querySelectorAll('.nav')[next].click();else syncNavSlider();
+}
+document.addEventListener('pointerup',finishNavDrag,{passive:true});
+document.addEventListener('pointercancel',e=>{
+  if(!navDrag||navDrag.id!==e.pointerId)return;
+  const wasDragging=navDrag.dragged;navDrag=null;
+  if(wasDragging)syncNavSlider();
+},{passive:true});
 const navObserver=new MutationObserver(syncNavSlider);navBar.querySelectorAll('.nav').forEach(x=>navObserver.observe(x,{attributes:true,attributeFilter:['class']}));
-function exportData(){let blob=new Blob([JSON.stringify({app:'киножурнал',version:1,movies},null,2)],{type:'application/json'});let a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='моя-коллекция-киножурнала.json';a.click();URL.revokeObjectURL(a.href)}$('exportBtn').onclick=exportData;$('importBtn').onclick=()=>$('importFile').click();$('importFile').onchange=async e=>{let f=e.target.files[0];if(!f)return;try{let d=JSON.parse(await f.text());let a=Array.isArray(d)?d:d.movies;if(!Array.isArray(a))throw Error();if(confirm(`заменить текущую коллекцию данными из файла (${a.length} записей)?`)){if(await save(a))alert('коллекция восстановлена')}}catch(err){alert('не удалось прочитать файл резервной копии')}e.target.value=''};
+// Validate the whole backup before confirmation or touching any storage.
+// Legacy bare arrays, numeric-string IDs, omitted optional metadata and
+// incomplete season counts are supported; imported records remain intact.
+function validateBackup(data){
+  const isObject=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
+  let rows;
+  if(Array.isArray(data))rows=data;
+  else if(isObject(data)){
+    if(data.app!==undefined&&(typeof data.app!=='string'||data.app.trim().toLocaleLowerCase('ru-RU')!=='киножурнал'))throw new Error('это резервная копия другого приложения');
+    if(data.version!==undefined&&data.version!==1&&data.version!=='1')throw new Error('неподдерживаемая версия резервной копии');
+    rows=data.movies;
+  }
+  if(!Array.isArray(rows))throw new Error('нет списка фильмов и сериалов');
+  const ids=new Set();
+  const validTypes=new Set(['Фильм','Мультфильм','Полнометражка','Сериал','Мульт-сериал','Аниме']);
+  const seriesTypes=new Set(['Сериал','Мульт-сериал','Аниме']);
+  const validStatuses=new Set(['Просмотрено','В планах','Смотрю','Хочу посмотреть']);
+  const integer=(value,min=0)=>{if(typeof value==='string'&&/^\d+$/.test(value))value=Number(value);return Number.isSafeInteger(value)&&value>=min?value:null};
+  const optionalText=value=>value===undefined||value===null||typeof value==='string';
+  const optionalYear=value=>optionalText(value)||(Number.isSafeInteger(value)&&value>=0);
+  return rows.map((row,index)=>{
+    const fail=reason=>{throw new Error('запись № '+(index+1)+': '+reason)};
+    if(!isObject(row))fail('ожидается объект фильма или сериала');
+    const id=integer(row.id,1);
+    if(id===null||id>=Number.MAX_SAFE_INTEGER)fail('некорректный ID');
+    if(ids.has(id))fail('повторяющийся ID '+id);
+    ids.add(id);
+    if(typeof row.title!=='string'||!row.title.trim())fail('не указано название');
+    if(typeof row.type!=='string'||!validTypes.has(normalizeType(row.type)))fail('неизвестный тип');
+    const type=normalizeType(row.type),series=seriesTypes.has(type);
+    if(typeof row.status!=='string'||!validStatuses.has(row.status))fail('неизвестный статус просмотра');
+    if(!series&&row.status==='Смотрю')fail('статус «Смотрю» допустим только для сериалов');
+    if(!optionalText(row.genre))fail('жанр должен быть строкой');
+    if(!optionalText(row.poster))fail('постер должен быть строкой');
+    if(!optionalYear(row.year)||!optionalYear(row.yearEnd))fail('год должен быть строкой или целым числом');
+    if(row.releaseStatus!=null&&row.releaseStatus!==''&&!['Выходит','Завершён','Приостановлен'].includes(row.releaseStatus))fail('неизвестный статус выхода');
+    if(row.pinned!=null&&typeof row.pinned!=='boolean')fail('закрепление должно быть логическим значением');
+    const year=String(row.year??'').trim(),yearEnd=String(row.yearEnd??'').trim();
+    if(series&&/^\d{4}$/.test(year)&&/^\d{4}$/.test(yearEnd)&&Number(yearEnd)<Number(year))fail('год окончания раньше года выпуска');
+    if(series&&yearEnd&&['Выходит','Приостановлен'].includes(row.releaseStatus))fail('статус выхода противоречит году окончания');
+    if(row.poster){
+      const poster=row.poster.trim();
+      if(/^data:/i.test(poster)&&!/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(poster))fail('некорректное изображение постера');
+      if(/^[a-z][a-z0-9+.-]*:/i.test(poster)&&! /^(https?:\/\/[^/\s?#]+(?:[/?#]|$)|data:image\/)/i.test(poster))fail('некорректный адрес постера');
+    }
+    if(row.seasons!==undefined&&row.seasons!==null){
+      if(!Array.isArray(row.seasons))fail('сезоны должны быть списком');
+      const seasonNumbers=new Set();
+      row.seasons.forEach((season,position)=>{
+        const error=message=>fail('сезон № '+(position+1)+': '+message);
+        if(!isObject(season))error('некорректная запись');
+        const number=season.number==null?position+1:integer(season.number,1);
+        if(number===null||seasonNumbers.has(number))error('некорректный или повторяющийся номер');
+        seasonNumbers.add(number);
+        const total=season.total==null?0:integer(season.total),watched=season.watched==null?null:integer(season.watched);
+        if(total===null||total>100000)error('некорректное число серий');
+        if(season.watched!=null&&(watched===null||watched>total))error('некорректное число просмотренных серий');
+        if(season.watchedEpisodes!=null){
+          const list=season.watchedEpisodes;
+          if(!Array.isArray(list)||list.length>total||list.some(value=>typeof value!=='boolean'&&value!==0&&value!==1))error('некорректные отметки серий');
+          if(watched!==null&&list.filter(Boolean).length!==watched)error('отметки не совпадают с числом просмотренных серий');
+        }
+      });
+    }
+    // Preserve all fields; convert old numeric-string IDs to usable numbers.
+    return typeof row.id==='number'?row:{...row,id};
+  });
+}
+function exportData(){let blob=new Blob([JSON.stringify({app:'киножурнал',version:1,movies},null,2)],{type:'application/json'});let a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='моя-коллекция-киножурнала.json';a.click();URL.revokeObjectURL(a.href)}$('exportBtn').onclick=exportData;
+$('importBtn').onclick=()=>$('importFile').click();
+$('importFile').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    let data;
+    try{data=JSON.parse(await f.text())}catch(err){throw new Error('не удалось прочитать JSON-файл')}
+    const rows=validateBackup(data);
+    if(confirm(`заменить текущую коллекцию данными из файла (${rows.length} записей)?`)){
+      if(await save(rows))alert('коллекция восстановлена');
+    }
+  }catch(err){
+    alert('резервная копия не загружена: '+(err?.message||'некорректный файл')+'. текущая коллекция не изменена.');
+  }finally{e.target.value=''}
+};
 window.editMovie=editMovie; window.cycleStatus=cycleStatus; window.togglePinned=togglePinned; window.selectSeriesSeason=selectSeriesSeason; window.toggleSeriesEpisode=toggleSeriesEpisode;
 let statusSwipeStart=null;const library=$('libraryView');library.addEventListener('touchstart',e=>{if(e.touches.length!==1)return;statusSwipeStart={x:e.touches[0].clientX,y:e.touches[0].clientY}},{passive:true});library.addEventListener('touchend',e=>{if(!statusSwipeStart||!e.changedTouches.length)return;const dx=e.changedTouches[0].clientX-statusSwipeStart.x,dy=e.changedTouches[0].clientY-statusSwipeStart.y;statusSwipeStart=null;if(Math.abs(dx)<65||Math.abs(dx)<Math.abs(dy)*1.25||$('modal').classList.contains('show'))return;if(e.target.closest('input,select,textarea,button,.episode-dots,.season-switch,.genre-menu,.picker-menu'))return;const values=page==='series'?['Все','Смотрю','В планах','Просмотрено']:['Все','В планах','Просмотрено'];let index=values.indexOf(filter);if(index<0)index=0;const nextIndex=Math.max(0,Math.min(values.length-1,index+(dx<0?1:-1)));if(nextIndex===index)return;filter=values[nextIndex];if(page==='series'){if(filter==='Смотрю')$('sort').value='progress';else if($('sort').value==='progress')$('sort').value='new'}[...$('tabs').querySelectorAll('.tab')].forEach(b=>b.classList.toggle('active',b.dataset.filter===filter));renderGrid()},{passive:true});
 render();
